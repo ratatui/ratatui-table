@@ -78,4 +78,6 @@ extern crate alloc;
 mod table;
 
 #[doc(inline)]
-pub use table::{Cell, HighlightPlacement, HighlightSpacing, Row, Table, TableBorders, TableState};
+pub use table::{
+    Cell, HighlightPlacement, HighlightSpacing, Row, Table, TableBorders, TableState, TableView,
+};
