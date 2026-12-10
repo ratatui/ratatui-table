@@ -2,7 +2,8 @@ use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Style, Styled};
 use ratatui_core::text::Text;
-use ratatui_core::widgets::Widget;
+
+use super::paint::{apply_style, render_text};
 
 /// A [`Cell`] contains the [`Text`] to be displayed in a [`Row`] of a [`Table`].
 ///
@@ -177,8 +178,8 @@ impl<'a> Cell<'a> {
 
 impl Cell<'_> {
     pub(crate) fn render(&self, area: Rect, buf: &mut Buffer) {
-        buf.set_style(area, self.style);
-        Widget::render(&self.content, area, buf);
+        apply_style(buf, area, self.style);
+        render_text(&self.content, area, buf);
     }
 }
 

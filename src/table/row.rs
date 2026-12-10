@@ -245,10 +245,12 @@ impl<'a> Row<'a> {
 // private methods for rendering
 impl Row<'_> {
     /// Returns the total height of the row.
-    pub(crate) const fn height_with_margin(&self) -> u16 {
-        self.height
-            .saturating_add(self.top_margin)
-            .saturating_add(self.bottom_margin)
+    /// The columns the row's cells cover, counting spans.
+    pub(crate) fn column_count(&self) -> usize {
+        self.cells
+            .iter()
+            .map(|cell| usize::from(cell.column_span))
+            .sum()
     }
 
     pub(crate) fn column_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {

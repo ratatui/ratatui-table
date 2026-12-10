@@ -40,6 +40,7 @@ serde = { version = "1.0.228", default-features = false, features = ["derive"], 
 strum = { version = "0.28", default-features = false, features = ["derive"] }
 
 [dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 pretty_assertions = "1"
 ratatui = { version = "0.30.2", default-features = false }
 rstest = "0.26"
@@ -62,3 +63,7 @@ must_use_candidate = "allow"
 iter_on_single_items = "allow"
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+
+[[bench]]
+name = "borrowed_rows"
+harness = false

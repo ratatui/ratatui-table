@@ -21,7 +21,9 @@ use self::border_grid::BorderGrid;
 pub use self::cell::Cell;
 pub use self::highlight_placement::HighlightPlacement;
 pub use self::highlight_spacing::HighlightSpacing;
+use self::paint::{apply_style, render_text};
 pub use self::row::Row;
+use self::source::RowSource;
 pub use self::state::TableState;
 pub use self::table_borders::TableBorders;
 
@@ -29,7 +31,9 @@ mod border_grid;
 mod cell;
 mod highlight_placement;
 mod highlight_spacing;
+mod paint;
 mod row;
+mod source;
 mod state;
 mod table_borders;
 
@@ -113,18 +117,19 @@ impl LazyRowProvider<'_> {
     fn height_of(&self, index: usize) -> u16 {
         self.heights.height_of(index)
     }
+}
 
-    fn visible_rows(
-        &self,
-        state: &TableState,
-        area: Rect,
-        borders: TableBorders,
-    ) -> (usize, usize) {
-        visible_row_range(self.count, state, area, borders, |index| {
-            let height = self.height_of(index);
-            (height, height)
-        })
-    }
+/// Return the indexes of the visible rows of `rows`, reading only their extents.
+fn visible_rows<R: RowSource + ?Sized>(
+    rows: &R,
+    state: &TableState,
+    area: Rect,
+    borders: TableBorders,
+) -> (usize, usize) {
+    visible_row_range(rows.len(), state, area, borders, |index| {
+        let extent = rows.extent(index);
+        (extent.height, extent.total())
+    })
 }
 
 /// Return the indexes of the visible rows, for eager and lazy rows alike.
@@ -338,6 +343,8 @@ impl core::hash::Hash for LazyRowProvider<'_> {
 ///
 /// - [`Table::new`] creates a new [`Table`] with the given rows.
 /// - [`Table::default`] creates an empty [`Table`]. You can then add rows using [`Table::rows`].
+/// - [`Table::view`] draws rows that your app keeps in its state, without copying them. See
+///   [Drawing rows from app state](#drawing-rows-from-app-state).
 ///
 /// # Setter methods
 ///
@@ -517,6 +524,43 @@ impl core::hash::Hash for LazyRowProvider<'_> {
 /// frame.render_stateful_widget(table, area, &mut table_state);
 /// # }
 /// ```
+///
+/// # Drawing rows from app state
+///
+/// [`Table::new`] and [`Table::rows`] take ownership of the rows, so an app that keeps its rows in
+/// its state would clone all of them every frame. Instead, keep the table, the rows and the
+/// [`TableState`] as separate fields, and draw with [`Table::view`]. It borrows the table and the
+/// rows, and leaves the state free to borrow mutably:
+///
+/// ```rust
+/// # use ratatui::buffer::Buffer;
+/// # use ratatui::layout::{Constraint, Rect};
+/// # use ratatui::widgets::StatefulWidget;
+/// # use ratatui_table::{Row, Table, TableState};
+/// struct App {
+///     rows: Vec<Row<'static>>,
+///     table: Table<'static>,
+///     state: TableState,
+/// }
+///
+/// impl App {
+///     fn render(&mut self, area: Rect, buf: &mut Buffer) {
+///         let table_view = self.table.view(&self.rows);
+///         table_view.render(area, buf, &mut self.state);
+///     }
+/// }
+/// # let mut app = App {
+/// #     rows: vec![Row::new(["a", "b"])],
+/// #     table: Table::default().widths([Constraint::Length(1); 2]),
+/// #     state: TableState::default(),
+/// # };
+/// # let area = Rect::new(0, 0, 3, 1);
+/// # app.render(area, &mut Buffer::empty(area));
+/// ```
+///
+/// Drawing reads only the rows on screen, so a frame takes the same time at a thousand rows or a
+/// million, as long as the table has widths. Without widths, the table reads every row to size
+/// its default columns.
 ///
 /// [`Stylize`]: ratatui_core::style::Stylize
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
@@ -847,6 +891,43 @@ impl<'a> Table<'a> {
     /// ```
     ///
     /// [`Color`]: ratatui_core::style::Color
+    /// # Drawing rows from app state
+    ///
+    /// [`Table::new`] and [`Table::rows`] take ownership of the rows, so an app that keeps its rows
+    /// in its state would clone all of them every frame. Instead, keep the table, the rows and the
+    /// [`TableState`] as separate fields, and draw with [`Table::view`]. It borrows the table and
+    /// the rows, and leaves the state free to borrow mutably:
+    ///
+    /// ```rust
+    /// # use ratatui::buffer::Buffer;
+    /// # use ratatui::layout::{Constraint, Rect};
+    /// # use ratatui::widgets::StatefulWidget;
+    /// # use ratatui_table::{Row, Table, TableState};
+    /// struct App {
+    ///     rows: Vec<Row<'static>>,
+    ///     table: Table<'static>,
+    ///     state: TableState,
+    /// }
+    ///
+    /// impl App {
+    ///     fn render(&mut self, area: Rect, buf: &mut Buffer) {
+    ///         let table_view = self.table.view(&self.rows);
+    ///         table_view.render(area, buf, &mut self.state);
+    ///     }
+    /// }
+    /// # let mut app = App {
+    /// #     rows: vec![Row::new(["a", "b"])],
+    /// #     table: Table::default().widths([Constraint::Length(1); 2]),
+    /// #     state: TableState::default(),
+    /// # };
+    /// # let area = Rect::new(0, 0, 3, 1);
+    /// # app.render(area, &mut Buffer::empty(area));
+    /// ```
+    ///
+    /// Drawing reads only the rows on screen, so a frame takes the same time at a thousand rows or
+    /// a million, as long as the table has widths. Without widths, the table reads every row to
+    /// size its default columns.
+    ///
     /// [`Stylize`]: ratatui_core::style::Stylize
     #[must_use = "method moves the value of self and returns the modified value"]
     pub fn style<S: Into<Style>>(mut self, style: S) -> Self {
@@ -1314,7 +1395,24 @@ impl StatefulWidget for &Table<'_> {
     type State = TableState;
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        buf.set_style(area, self.style);
+        match &self.lazy {
+            Some(provider) => self.render_with(provider, area, buf, state),
+            None => self.render_with(self.rows.as_slice(), area, buf, state),
+        }
+    }
+}
+
+impl Table<'_> {
+    /// Draws the table's settings over `rows`: its own rows, its lazy provider, or rows passed to
+    /// [`Table::view`].
+    fn render_with<R: RowSource + ?Sized>(
+        &self,
+        rows: &R,
+        area: Rect,
+        buf: &mut Buffer,
+        state: &mut TableState,
+    ) {
+        apply_style(buf, area, self.style);
         self.block.as_ref().render(area, buf);
         let frame = self.block.inner_if_some(area);
         let table_area = self.borders.inner(frame);
@@ -1324,7 +1422,7 @@ impl StatefulWidget for &Table<'_> {
             return;
         }
 
-        let row_count = self.row_count();
+        let row_count = rows.len();
         if state.selected.is_some_and(|s| s >= row_count) {
             state.select(Some(row_count.saturating_sub(1)));
         }
@@ -1333,7 +1431,7 @@ impl StatefulWidget for &Table<'_> {
             state.select(None);
         }
 
-        let column_count = self.column_count();
+        let column_count = self.column_count(rows, state.selected_column());
         if state.selected_column.is_some_and(|s| s >= column_count) {
             state.select_column(Some(column_count.saturating_sub(1)));
         }
@@ -1373,6 +1471,7 @@ impl StatefulWidget for &Table<'_> {
         }
 
         self.render_rows(
+            rows,
             rows_area,
             buf,
             selection_width,
@@ -1396,31 +1495,43 @@ impl StatefulWidget for &Table<'_> {
 
 // private methods for rendering
 impl Table<'_> {
+    /// Splits `area` into the header, rows and footer bands, top to bottom.
+    ///
+    /// Every band but the rows has a fixed height and the rows take what is left, so when the
+    /// fixed bands fit this is a running sum. An area too short for them goes to the constraint
+    /// solver, which decides which band gives way.
     fn layout(&self, area: Rect) -> [Rect; 9] {
-        let header_top_margin = self.header.as_ref().map_or(0, |h| h.top_margin);
-        let header_height = self.header.as_ref().map_or(0, |h| h.height);
-        let header_bottom_margin = self.header.as_ref().map_or(0, |h| h.bottom_margin);
-        let footer_top_margin = self.footer.as_ref().map_or(0, |h| h.top_margin);
-        let footer_height = self.footer.as_ref().map_or(0, |f| f.height);
-        let footer_bottom_margin = self.footer.as_ref().map_or(0, |h| h.bottom_margin);
-        let header_line = u16::from(
-            self.header.is_some() && self.borders.contains(TableBorders::HEADER_SEPARATOR),
-        );
-        let footer_line = u16::from(
-            self.footer.is_some() && self.borders.contains(TableBorders::FOOTER_SEPARATOR),
-        );
-        Layout::vertical([
-            Constraint::Length(header_top_margin),
-            Constraint::Length(header_height),
-            Constraint::Length(header_bottom_margin),
-            Constraint::Length(header_line),
-            Constraint::Min(0),
-            Constraint::Length(footer_line),
-            Constraint::Length(footer_top_margin),
-            Constraint::Length(footer_height),
-            Constraint::Length(footer_bottom_margin),
-        ])
-        .areas(area)
+        const ROWS: usize = 4;
+        let header = self.header.as_ref();
+        let footer = self.footer.as_ref();
+        let header_line = header.is_some() && self.borders.contains(TableBorders::HEADER_SEPARATOR);
+        let footer_line = footer.is_some() && self.borders.contains(TableBorders::FOOTER_SEPARATOR);
+        let mut heights = [
+            header.map_or(0, |row| row.top_margin),
+            header.map_or(0, |row| row.height),
+            header.map_or(0, |row| row.bottom_margin),
+            u16::from(header_line),
+            0,
+            u16::from(footer_line),
+            footer.map_or(0, |row| row.top_margin),
+            footer.map_or(0, |row| row.height),
+            footer.map_or(0, |row| row.bottom_margin),
+        ];
+
+        let fixed: u32 = heights.iter().copied().map(u32::from).sum();
+        let Some(rows) = u32::from(area.height).checked_sub(fixed) else {
+            let mut constraints = heights.map(Constraint::Length);
+            constraints[ROWS] = Constraint::Min(0);
+            return Layout::vertical(constraints).areas(area);
+        };
+
+        heights[ROWS] = rows as u16;
+        let mut y = area.y;
+        heights.map(|height| {
+            let band = Rect { y, height, ..area };
+            y = y.saturating_add(height);
+            band
+        })
     }
 
     /// The `x` and `width` fields of each `Rect` in `column_widths` denote the starting
@@ -1433,18 +1544,19 @@ impl Table<'_> {
         column_widths: &[Rect],
     ) {
         if let Some(row) = row {
-            buf.set_style(area, row.style);
+            apply_style(buf, area, row.style);
             self.render_row_cells(buf, column_widths, &row.cells, area);
         }
     }
 
-    /// Render the table rows
+    /// Render the visible rows, building or borrowing only those.
     ///
     /// The `x` and `width` fields of each `Rect` in `column_widths` denote the starting
     /// x-coordinate and width of each column in the table.
     #[expect(clippy::too_many_arguments)]
-    fn render_rows(
+    fn render_rows<R: RowSource + ?Sized>(
         &self,
+        rows: &R,
         area: Rect,
         buf: &mut Buffer,
         selection_width: u16,
@@ -1453,48 +1565,31 @@ impl Table<'_> {
         symbol_columns: &[bool],
         grid: &mut BorderGrid,
     ) {
-        if let Some(ref provider) = self.lazy {
-            self.render_lazy_rows(
-                area,
-                buf,
-                selection_width,
-                state,
-                columns_widths,
-                symbol_columns,
-                provider,
-                grid,
-            );
+        let count = rows.len();
+        if count == 0 {
             return;
         }
 
-        if self.rows.is_empty() {
-            return;
-        }
-
-        let (start_index, end_index) = self.visible_rows(state, area);
+        let (start_index, end_index) = visible_rows(rows, state, area, self.borders);
         state.offset = start_index;
 
-        let mut y_offset = 0_u16;
-
+        let mut top = area.y;
         let mut selected_row_area = None;
-        for (i, row) in self
-            .rows
-            .iter()
-            .enumerate()
-            .skip(start_index)
-            .take(end_index - start_index)
-        {
-            let top = area.y.saturating_add(y_offset);
-            let y = top.saturating_add(row.top_margin);
-            let height = (y + row.height).min(area.bottom()).saturating_sub(y);
+        for i in start_index..end_index {
+            let extent = rows.extent(i);
+            let row = rows.row(i);
+            let y = top.saturating_add(extent.top_margin);
+            let height = y
+                .saturating_add(extent.height)
+                .min(area.bottom())
+                .saturating_sub(y);
             let row_area = Rect { y, height, ..area };
-            buf.set_style(row_area, row.style);
+            apply_style(buf, row_area, row.style);
 
-            let is_selected = state.selected() == Some(i);
             self.render_highlight_symbol(
                 buf,
                 row_area,
-                row,
+                &row,
                 i,
                 start_index,
                 state,
@@ -1503,80 +1598,16 @@ impl Table<'_> {
                 selection_width,
             );
             self.render_row_cells(buf, columns_widths, &row.cells, row_area);
-            if is_selected {
+            if state.selected() == Some(i) {
                 selected_row_area = Some(row_area);
             }
-            y_offset = y_offset.saturating_add(row.height_with_margin());
-            let line_y = area.y.saturating_add(y_offset);
-            grid.add_spans(top..line_y.min(area.bottom()), row);
-            let below = self.borders.separator_height_below(i, self.rows.len());
+            let line_y = top.saturating_add(extent.total());
+            grid.add_spans(top..line_y.min(area.bottom()), &row);
+            let below = self.borders.separator_height_below(i, count);
             if below > 0 && i + 1 < end_index && line_y < area.bottom() {
                 grid.add_horizontal(line_y);
             }
-            y_offset = y_offset.saturating_add(below);
-        }
-
-        self.apply_highlight_styles(buf, area, selected_row_area, state, columns_widths);
-    }
-
-    /// Render visible rows from a lazy provider, calling the factory only for the visible range.
-    #[expect(clippy::too_many_arguments)]
-    fn render_lazy_rows(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        selection_width: u16,
-        state: &mut TableState,
-        columns_widths: &[Rect],
-        symbol_columns: &[bool],
-        provider: &LazyRowProvider,
-        grid: &mut BorderGrid,
-    ) {
-        if provider.count == 0 {
-            return;
-        }
-
-        let (start_index, end_index) = provider.visible_rows(state, area, self.borders);
-        state.offset = start_index;
-
-        let mut y = area.y;
-        let mut selected_row_area = None;
-
-        for index in start_index..end_index {
-            let row = (provider.factory)(index);
-            // The provider owns the geometry: a height or margin set on the row would make what is
-            // drawn disagree with the scroll calculation, which never sees the row itself.
-            let row_height = provider.height_of(index);
-            let height = y
-                .saturating_add(row_height)
-                .min(area.bottom())
-                .saturating_sub(y);
-            let row_area = Rect { y, height, ..area };
-            buf.set_style(row_area, row.style);
-
-            let is_selected = state.selected() == Some(index);
-            self.render_highlight_symbol(
-                buf,
-                row_area,
-                &row,
-                index,
-                start_index,
-                state,
-                columns_widths,
-                symbol_columns,
-                selection_width,
-            );
-            self.render_row_cells(buf, columns_widths, &row.cells, row_area);
-            if is_selected {
-                selected_row_area = Some(row_area);
-            }
-            grid.add_spans(y..y.saturating_add(row_height).min(area.bottom()), &row);
-            y = y.saturating_add(row_height);
-            let below = self.borders.separator_height_below(index, provider.count);
-            if below > 0 && index + 1 < end_index && y < area.bottom() {
-                grid.add_horizontal(y);
-            }
-            y = y.saturating_add(below);
+            top = line_y.saturating_add(below);
         }
 
         self.apply_highlight_styles(buf, area, selected_row_area, state, columns_widths);
@@ -1603,16 +1634,16 @@ impl Table<'_> {
 
         match (selected_row_area, selected_column_area) {
             (Some(row_area), Some(col_area)) => {
-                buf.set_style(row_area, self.row_highlight_style);
-                buf.set_style(col_area, self.column_highlight_style);
+                apply_style(buf, row_area, self.row_highlight_style);
+                apply_style(buf, col_area, self.column_highlight_style);
                 let cell_area = row_area.intersection(col_area);
-                buf.set_style(cell_area, self.cell_highlight_style);
+                apply_style(buf, cell_area, self.cell_highlight_style);
             }
             (Some(row_area), None) => {
-                buf.set_style(row_area, self.row_highlight_style);
+                apply_style(buf, row_area, self.row_highlight_style);
             }
             (None, Some(col_area)) => {
-                buf.set_style(col_area, self.column_highlight_style);
+                apply_style(buf, col_area, self.column_highlight_style);
             }
             (None, None) => (),
         }
@@ -1688,8 +1719,8 @@ impl Table<'_> {
                 width: selection_width,
                 ..row_area
             };
-            buf.set_style(symbol_area, row.style);
-            (&self.highlight_symbol).render(symbol_area, buf);
+            apply_style(buf, symbol_area, row.style);
+            render_text(&self.highlight_symbol, symbol_area, buf);
         }
     }
 
@@ -1728,13 +1759,6 @@ impl Table<'_> {
         Some(Rect::new(first.x, first.y, width, 1))
     }
 
-    fn visible_rows(&self, state: &TableState, area: Rect) -> (usize, usize) {
-        visible_row_range(self.rows.len(), state, area, self.borders, |index| {
-            let row = &self.rows[index];
-            (row.height, row.height_with_margin())
-        })
-    }
-
     /// Get all offsets and widths of all user specified columns.
     ///
     /// Returns (x, width). When self.widths is empty, it is assumed `.widths()` has not been called
@@ -1757,7 +1781,11 @@ impl Table<'_> {
         // left, then push each column right past the slots that precede it. Two passes rather
         // than interleaving the slots into the constraints, so `flex` and `column_spacing` keep
         // acting on the columns alone.
-        let slots = symbol_columns.iter().filter(|slot| **slot).count() as u16;
+        let slots = symbol_columns
+            .iter()
+            .take(widths.len())
+            .filter(|slot| **slot)
+            .count() as u16;
         let content_width = max_width.saturating_sub(selection_width * slots);
         let rects = Layout::horizontal(widths)
             .flex(self.flex)
@@ -1777,34 +1805,37 @@ impl Table<'_> {
             .collect()
     }
 
-    /// The number of rows in the table, whether they are stored eagerly or built lazily.
-    fn row_count(&self) -> usize {
-        self.lazy
-            .as_ref()
-            .map_or(self.rows.len(), |provider| provider.count)
-    }
-
-    fn column_count(&self) -> usize {
-        // Lazy rows cannot be inspected without building them, so the column count comes from the
-        // widths (which `Table::lazy_rows` requires) and from the header and footer.
-        let lazy_columns = if self.lazy.is_some() {
-            self.widths.len()
+    /// The number of columns in the widest row, capped at the columns that rendering reads: one
+    /// per width, and the selected column.
+    ///
+    /// The header and footer are counted first, so when either fills every width no row is read.
+    /// Without widths, the equal default widths need the exact count, so every row is read.
+    fn column_count<R: RowSource + ?Sized>(
+        &self,
+        rows: &R,
+        selected_column: Option<usize>,
+    ) -> usize {
+        let cap = if self.widths.is_empty() {
+            usize::MAX
         } else {
-            0
+            self.widths
+                .len()
+                .max(selected_column.map_or(0, |column| column.saturating_add(1)))
         };
-        self.rows
+        let fixed = self
+            .header
             .iter()
             .chain(self.footer.iter())
-            .chain(self.header.iter())
-            .map(|row| {
-                row.cells
-                    .iter()
-                    .map(|cell| usize::from(cell.column_span))
-                    .sum()
-            })
-            .chain(Some(lazy_columns))
+            .map(Row::column_count)
             .max()
-            .unwrap_or_default()
+            .unwrap_or(0);
+        if fixed >= cap {
+            return cap;
+        }
+        // A source that cannot count its columns without building every row (lazy rows) takes
+        // them from the widths, which `Table::lazy_rows` requires.
+        let rows_columns = rows.column_count(cap).unwrap_or(self.widths.len());
+        fixed.max(rows_columns).min(cap)
     }
 
     /// Returns the width of the selection column if anything is selected, or the
@@ -1819,6 +1850,73 @@ impl Table<'_> {
         } else {
             0
         }
+    }
+}
+
+impl<'a> Table<'a> {
+    /// Draws `rows` with this table's settings, without copying them.
+    ///
+    /// Use this when your app keeps its rows in its state. The table holds the columns, header,
+    /// footer, borders and styles, and the rows are passed in each time you draw. The table's own
+    /// rows, including any [lazy rows](Table::lazy_rows), are ignored.
+    ///
+    /// The table, the rows and the [`TableState`] can be three separate fields of your app, so
+    /// drawing borrows each of them on its own.
+    ///
+    /// ```rust
+    /// use ratatui::buffer::Buffer;
+    /// use ratatui::layout::{Constraint, Rect};
+    /// use ratatui::widgets::StatefulWidget;
+    /// use ratatui_table::{Row, Table, TableState};
+    ///
+    /// struct App {
+    ///     table: Table<'static>,
+    ///     rows: Vec<Row<'static>>,
+    ///     state: TableState,
+    /// }
+    ///
+    /// impl App {
+    ///     fn render(&mut self, area: Rect, buf: &mut Buffer) {
+    ///         let table_view = self.table.view(&self.rows);
+    ///         table_view.render(area, buf, &mut self.state);
+    ///     }
+    /// }
+    ///
+    /// let mut app = App {
+    ///     table: Table::default()
+    ///         .widths([Constraint::Length(5), Constraint::Length(5)])
+    ///         .header(Row::new(["Col1", "Col2"])),
+    ///     rows: vec![Row::new(["Cell1", "Cell2"]), Row::new(["Cell3", "Cell4"])],
+    ///     state: TableState::default().with_selected(0),
+    /// };
+    /// let area = Rect::new(0, 0, 11, 3);
+    /// let mut buf = Buffer::empty(area);
+    /// app.render(area, &mut buf);
+    /// ```
+    #[must_use = "a view draws nothing until it is rendered"]
+    pub const fn view<'v>(&'v self, rows: &'v [Row<'v>]) -> TableView<'v, 'a> {
+        TableView { table: self, rows }
+    }
+}
+
+/// A [`Table`] drawn over rows it borrows. Created by [`Table::view`].
+#[derive(Debug, Clone, Copy)]
+pub struct TableView<'v, 'a> {
+    table: &'v Table<'a>,
+    rows: &'v [Row<'v>],
+}
+
+impl Widget for TableView<'_, '_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        StatefulWidget::render(self, area, buf, &mut TableState::default());
+    }
+}
+
+impl StatefulWidget for TableView<'_, '_> {
+    type State = TableState;
+
+    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        self.table.render_with(self.rows, area, buf, state);
     }
 }
 
@@ -1883,13 +1981,13 @@ mod tests {
 
         let state = TableState::default();
         assert_eq!(
-            lazy.visible_rows(&state, area, TableBorders::empty()),
+            visible_rows(lazy, &state, area, TableBorders::empty()),
             (0, 1)
         );
 
         let state = TableState::default().with_selected(3);
         assert_eq!(
-            lazy.visible_rows(&state, area, TableBorders::empty()),
+            visible_rows(lazy, &state, area, TableBorders::empty()),
             (1, 4)
         );
     }
@@ -2798,6 +2896,25 @@ mod tests {
             assert_eq!(buf, Buffer::with_lines(["A1 A2       ", "B1 B2       "]));
         }
 
+        #[rstest]
+        #[case::no_column_selected(None)]
+        #[case::column_past_the_widths_selected(Some(2))]
+        fn cells_past_the_widths_get_no_slot(#[case] selected_column: Option<usize>) {
+            // The third cell has no width, so the table does not draw it, and its symbol slot
+            // must not take space from the columns it does draw.
+            let rows = [Row::new(["A1", "A2", "A3"])];
+            let table = Table::new(rows, [Constraint::Length(2), Constraint::Fill(1)])
+                .highlight_symbol(">>")
+                .highlight_placement(HighlightPlacement::AllColumns);
+            let mut state = TableState::new()
+                .with_selected(0)
+                .with_selected_column(selected_column);
+            let area = Rect::new(0, 0, 10, 1);
+            let mut buf = Buffer::empty(area);
+            StatefulWidget::render(table, area, &mut buf, &mut state);
+            assert_eq!(buf, Buffer::with_lines([">>A1 >>A2 "]));
+        }
+
         #[test]
         fn symbol_follows_columns_not_spanned_cells() {
             // The first cell spans two columns, so cell index 1 is column index 2. With a slot on
@@ -2839,6 +2956,94 @@ mod tests {
     }
 
     // test how constraints interact with table column width allocation
+    mod bands {
+        use super::*;
+
+        /// The `[top margin, height, bottom margin]` of a header or footer.
+        type Fixed = Option<[u16; 3]>;
+
+        fn row([top, height, bottom]: [u16; 3]) -> Row<'static> {
+            Row::new(["a"])
+                .top_margin(top)
+                .height(height)
+                .bottom_margin(bottom)
+        }
+
+        /// A table with the given header and footer, and the heights of its eight fixed bands.
+        fn table(header: Fixed, footer: Fixed, separators: bool) -> (Table<'static>, [u16; 8]) {
+            let mut table = Table::default();
+            if separators {
+                table = table.borders(TableBorders::ALL);
+            }
+            if let Some(header) = header {
+                table = table.header(row(header));
+            }
+            if let Some(footer) = footer {
+                table = table.footer(row(footer));
+            }
+            let [header_top, header_height, header_bottom] = header.unwrap_or_default();
+            let [footer_top, footer_height, footer_bottom] = footer.unwrap_or_default();
+            let [header_line, footer_line] =
+                [header, footer].map(|row| u16::from(separators && row.is_some()));
+            let fixed = [
+                header_top,
+                header_height,
+                header_bottom,
+                header_line,
+                footer_line,
+                footer_top,
+                footer_height,
+                footer_bottom,
+            ];
+            (table, fixed)
+        }
+
+        #[rstest]
+        #[case::rows_only(None, None)]
+        #[case::header(Some([0, 1, 0]), None)]
+        #[case::footer(None, Some([0, 1, 0]))]
+        #[case::margins_and_tall_rows(Some([1, 2, 3]), Some([3, 2, 1]))]
+        #[case::hidden_header(Some([0, 0, 0]), Some([0, 1, 0]))]
+        fn bands_that_fit_match_the_solver(
+            #[case] header: Fixed,
+            #[case] footer: Fixed,
+            #[values(false, true)] separators: bool,
+        ) {
+            let (table, fixed) = table(header, footer, separators);
+            let mut bands = fixed.map(Length).to_vec();
+            bands.insert(4, Min(0));
+            for spare in [0, 1, 7, 40] {
+                let area = Rect::new(3, 5, 9, fixed.iter().sum::<u16>() + spare);
+                let solved: [Rect; 9] = Layout::vertical(bands.clone()).areas(area);
+                assert_eq!(table.layout(area), solved, "{spare} lines for the rows");
+            }
+        }
+
+        #[rstest]
+        #[case::header_and_footer(Some([0, 1, 0]), Some([0, 1, 0]))]
+        #[case::margins_and_tall_rows(Some([1, 2, 3]), Some([3, 2, 1]))]
+        fn bands_that_do_not_fit_still_tile_the_area(#[case] header: Fixed, #[case] footer: Fixed) {
+            let (table, fixed) = table(header, footer, true);
+            for height in 1..fixed.iter().sum() {
+                let area = Rect::new(3, 5, 9, height);
+                let mut y = area.y;
+                for band in table.layout(area) {
+                    assert_eq!((band.x, band.width, band.y), (area.x, area.width, y));
+                    y = band.bottom();
+                }
+                assert_eq!(y, area.bottom(), "height {height}");
+            }
+        }
+
+        #[test]
+        fn bands_taller_than_u16_do_not_overflow() {
+            let (table, _) = table(Some([0, u16::MAX, 0]), Some([0, u16::MAX, 0]), false);
+            let area = Rect::new(0, 0, 4, 10);
+            let heights: u16 = table.layout(area).iter().map(|band| band.height).sum();
+            assert_eq!(heights, area.height);
+        }
+    }
+
     mod column_widths {
         use super::*;
 
@@ -3530,7 +3735,7 @@ mod tests {
         let table = Table::new(rows, Vec::<Constraint>::new())
             .header(header)
             .footer(footer);
-        let column_count = table.column_count();
+        let column_count = table.column_count(table.rows.as_slice(), None);
         assert_eq!(column_count, expected);
     }
 
@@ -3545,7 +3750,7 @@ mod tests {
     )]
     fn column_count_counts_spanned_columns(#[case] row: Row, #[case] expected: usize) {
         let table = Table::new([row], Vec::<Constraint>::new());
-        assert_eq!(table.column_count(), expected);
+        assert_eq!(table.column_count(table.rows.as_slice(), None), expected);
     }
 
     #[test]
@@ -3553,7 +3758,30 @@ mod tests {
         let table = Table::new([Row::new(["a"])], Vec::<Constraint>::new())
             .header(Row::new([Cell::new("H").column_span(3)]))
             .footer(Row::new([Cell::new("F").column_span(2)]));
-        assert_eq!(table.column_count(), 3);
+        assert_eq!(table.column_count(table.rows.as_slice(), None), 3);
+    }
+
+    #[test]
+    fn column_count_stops_at_the_widths_and_the_selected_column() {
+        let rows = [Row::new(["a", "b"]), Row::new(["a", "b", "c", "d"])];
+        let table = Table::new(rows, [Length(1); 2]);
+        assert_eq!(table.column_count(table.rows.as_slice(), None), 2);
+        assert_eq!(table.column_count(table.rows.as_slice(), Some(2)), 3);
+    }
+
+    #[rstest]
+    #[case::kept_inside_a_wider_later_row(3, 3)]
+    #[case::clamped_to_the_widest_row(9, 3)]
+    fn selected_column_past_the_widths_is_clamped_by_the_widest_row(
+        #[case] selected: usize,
+        #[case] expected: usize,
+    ) {
+        let rows = [Row::new(["a", "b"]), Row::new(["a", "b", "c", "d"])];
+        let table = Table::new(rows, [Length(1); 2]);
+        let mut state = TableState::new().with_selected_column(selected);
+        let area = Rect::new(0, 0, 4, 2);
+        StatefulWidget::render(table, area, &mut Buffer::empty(area), &mut state);
+        assert_eq!(state.selected_column(), Some(expected));
     }
 
     #[test]
