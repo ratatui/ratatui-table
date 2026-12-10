@@ -19,14 +19,6 @@ Show
 Sleep 1s
 Down@200ms 5
 Type "G" Sleep 1500ms
-
-# Cloning: every key press copies all 200,000 rows, and the draw time jumps.
-Type "c" Sleep 1500ms
-Up@400ms 3
-Sleep 1s
-
-# Back to borrowing.
-Type "c" Sleep 1500ms
 Up@200ms 3
 Type "g" Sleep 1500ms
 
